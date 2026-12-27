@@ -8,6 +8,7 @@ import html
 import traceback
 import hashlib
 import time
+import json
 import random
 from collections import deque
 import tempfile
@@ -31,6 +32,8 @@ from telegram import (
     ChatPermissions,
     ChatMemberAdministrator,
     ChatMemberOwner,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 
 from telegram import __version__ as ptb_version
@@ -1132,6 +1135,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if edit:
         await welcome_start_edit(update, context, -int(edit[1]))
         return
+    if context.user_data.pop("wl", None):
+        await update.message.reply_text("پنل خوش آمد بسته شد.", reply_markup=ReplyKeyboardRemove())
     payload = re.search(r"^/start(?:@\w+)?[\s=_]*-?(\d{5,20})\s*$", update.message.text or "")
     if payload:  # شناسه‌ی گروه همیشه منفی است
         await start_gate(update, context, -int(payload[1]))
@@ -5053,9 +5058,9 @@ async def temp_notice(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: st
 # ==================== پیام خوش‌آمدگویی ====================
 WELCOME_DEFAULT = (
     "{emoji} سلام {user} عزیز\n"
-    "به گروه {group} خوش آمدی 💖\n\n"
-    "⏰ ساعت: ( {time} )\n"
-    "📅 تاریخ: ( {date} )"
+    "به گروه {group} خوش آمدی\n\n"
+    "{clock} ساعت: ( {time} )\n"
+    "{calendar} تاریخ: ( {date} )"
 )
 WELCOME_TARGETS = {"link": "عضویت با لینک", "all": "همه اعضا", "added": "اعضای اد شده"}
 WELCOME_DELETE_STEPS = [0, 1, 5, 10, 30, 60]
@@ -5077,6 +5082,8 @@ def welcome_render(template: Optional[str], title: str, user: Any, now: Optional
     digits = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
     values = {
         "{emoji}": pe("3213468374049735417", "👋"),
+        "{clock}": pe("4405277661601259417", "⏰"),
+        "{calendar}": pe("4693155593985544993", "📅"),
         "{time}": f"{local:%H:%M}".translate(digits),
         "{date}": f"{WEEKDAYS_FA[local.weekday()]} {day:02d} {MONTHS_FA[month - 1]} {year}".translate(digits),
         "{group}": html.escape(title or "گروه"),
@@ -5088,6 +5095,35 @@ def welcome_render(template: Optional[str], title: str, user: Any, now: Optional
     return text
 
 
+def welcome_extras(chat_id: int) -> Tuple[str, str, List[List[str]]]:
+    """(نوع رسانه، file_id، دکمه‌ها)"""
+    saved = adv_settings_of(chat_id, "welcfg")
+    kind, _, file_id = saved.get("media", "").partition(":")
+    return kind, file_id, json.loads(saved.get("buttons") or "[]")
+
+
+async def welcome_post(context: ContextTypes.DEFAULT_TYPE, target: int, group, user: Any, **extra) -> Any:
+    """پیام خوش‌آمد کامل (متن، رسانه، دکمه‌ها) را به target می‌فرستد."""
+    kind, file_id, buttons = welcome_extras(group.id)
+    markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton(name, url=url)] for name, url in buttons]) if buttons else None
+    methods = {"photo": context.bot.send_photo, "video": context.bot.send_video,
+               "animation": context.bot.send_animation}
+
+    async def send(text, **kwargs):
+        if kind in methods:
+            return await methods[kind](target, file_id, caption=text, reply_markup=markup, **kwargs, **extra)
+        return await context.bot.send_message(target, text, reply_markup=markup, **kwargs, **extra)
+
+    try:
+        return await send_premium(send, welcome_render(group.welcome_message, group.title, user))
+    except BadRequest as e:  # متن، رسانه یا دکمه‌ی خراب: پیام ساده‌ی پیش‌فرض
+        logger.warning("Custom welcome failed in %s: %s", group.id, e)
+        return await send_premium(
+            lambda t, **kw: context.bot.send_message(target, t, **kw, **extra),
+            welcome_render(None, group.title, user))
+
+
 async def send_welcome(context: ContextTypes.DEFAULT_TYPE, message: Any, group, member: Any) -> None:
     if not group.welcome_enabled or member.is_bot:
         return
@@ -5097,15 +5133,8 @@ async def send_welcome(context: ContextTypes.DEFAULT_TYPE, message: Any, group, 
         return
     extra = {"api_kwargs": {"ephemeral_message_parameters": {"receiver_user_id": member.id}}} if cfg["hidden"] else {}
 
-    async def send(text, **kwargs):
-        return await context.bot.send_message(group.id, text, **kwargs, **extra)
-
     try:
-        try:
-            sent = await send_premium(send, welcome_render(group.welcome_message, group.title, member))
-        except BadRequest as e:  # متن دلخواه خراب است: پیش‌فرض
-            logger.warning("Custom welcome failed in %s: %s", group.id, e)
-            sent = await send_premium(send, welcome_render(None, group.title, member))
+        sent = await welcome_post(context, group.id, group, member, **extra)
     except TelegramError as e:
         logger.warning("Welcome failed in %s: %s", group.id, e)
         return
@@ -5203,45 +5232,131 @@ async def welcome_callback_handler(update: Update, context: ContextTypes.DEFAULT
                             "و گروه شلوغ نمی‌شود."), True
     elif action == "view":
         await safe_answer(query)
-        await send_premium(query.message.reply_text,
-                           welcome_render(group.welcome_message, group.title, query.from_user))
+        await welcome_post(context, chat_id, group, query.from_user)
         return
     await safe_answer(query, toast, show_alert=alert)
     await show_welcome_page(query, context)
 
 
+WL_TEXT, WL_MEDIA = "📝 تنظیم متن خوش آمد", "🎭 افزودن رسانه"
+WL_BUTTON, WL_END = "🔘 افزودن دکمه شیشه ای", "💾 پایان دادن"
+WL_RESET, WL_VIEW, WL_HELP = "🧹 ریست", "👁 مشاهده", "📒 راهنما"
+
+
+def welcome_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[WL_TEXT, WL_MEDIA], [WL_END, WL_BUTTON], [WL_HELP, WL_VIEW, WL_RESET]], resize_keyboard=True)
+
+
+def welcome_url(raw: str) -> str:
+    """لینک دکمه؛ رشته‌ی خالی یعنی نامعتبر."""
+    url = raw.strip()
+    if url.startswith("@"):
+        url = f"https://vibegram.chat/{url[1:]}"
+    elif not re.match(r"^https?://", url, re.I):
+        url = f"https://{url}"
+    return url if re.match(r"^https?://[^\s/]+\.[^\s/]+(/\S*)?$", url, re.I) else ""
+
+
 async def welcome_start_edit(update: Update, context: ContextTypes.DEFAULT_TYPE, group_id: int) -> None:
-    """دکمه‌ی «تنظیم پیام» کاربر را به پی‌وی می‌آورد."""
+    """دکمه‌ی «تنظیم پیام» کاربر را به پنل خوش‌آمد در پی‌وی می‌آورد."""
     if not await welcome_can_edit(context, group_id, update.effective_user.id):
         await update.message.reply_text("شما اجازه‌ی تغییر خوش‌آمدگویی این گروه را ندارید.")
         return
-    context.user_data["wl_wait"] = (group_id, time.monotonic() + 600)
-    await update.message.reply_text(
-        "متن جدید خوش‌آمدگویی را بفرستید (تا ۱۰ دقیقه).\n\n"
-        "{user} نام عضو\n{group} نام گروه\n{time} ساعت\n{date} تاریخ\n\n"
-        "برای انصراف بنویسید: لغو\nبرای متن پیش‌فرض بنویسید: پیش‌فرض")
+    context.user_data["wl"] = {"group": group_id, "step": None}
+    await update.message.reply_text("• گزینه‌ی مورد نظر خود را انتخاب کنید.", reply_markup=welcome_keyboard())
 
 
-async def welcome_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    waiting = context.user_data.get("wl_wait")
-    message = update.message
-    if not waiting or not message or not message.text:
+async def welcome_editor_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message, state = update.message, context.user_data.get("wl")
+    if not message:
         return
-    context.user_data.pop("wl_wait", None)
-    group_id, expires = waiting
-    if time.monotonic() > expires or not await welcome_can_edit(context, group_id, update.effective_user.id):
+    text = (message.text or "").strip()
+    if not state:
+        if text == WL_END:  # کیبورد مانده از اجرای قبلی
+            await message.reply_text("پنل بسته شد.", reply_markup=ReplyKeyboardRemove())
+            raise ApplicationHandlerStop
         return
-    text = normalize_fa(message.text).strip()
-    if text == normalize_fa("لغو"):
-        await message.reply_text("لغو شد.")
-    elif len(message.text) > 1500:
-        await message.reply_text("متن طولانی است (حداکثر ۱۵۰۰ کاراکتر). دوباره از پنل اقدام کنید.")
+    group_id = state["group"]
+    if not await welcome_can_edit(context, group_id, update.effective_user.id):
+        context.user_data.pop("wl", None)
+        await message.reply_text("دسترسی شما برداشته شده است.", reply_markup=ReplyKeyboardRemove())
+        raise ApplicationHandlerStop
+    group = await welcome_group(group_id)
+    kind, _, buttons = welcome_extras(group_id)
+
+    async def preview() -> None:
+        await welcome_post(context, message.chat.id, await welcome_group(group_id), update.effective_user)
+
+    menu = {WL_TEXT: "text", WL_MEDIA: "media", WL_BUTTON: "name"}
+    if text in menu:
+        state["step"] = menu[text]
+        prompts = {
+            "text": "📝 متن خوش آمد را ارسال کنید.\n\n{user} نام عضو\n{group} نام گروه\n{time} ساعت\n{date} تاریخ",
+            "media": "🎭 عکس، فیلم یا گیف خوش آمد را ارسال کنید.",
+            "name": "📝 گام اول:\nاسم دکمه را وارد کنید",
+        }
+        if text == WL_BUTTON and len(buttons) >= 10:
+            state["step"] = None
+            await message.reply_text("حداکثر ۱۰ دکمه؛ برای حذف از «ریست» استفاده کنید.")
+        else:
+            await message.reply_text(prompts[state["step"]])
+    elif text == WL_END:
+        context.user_data.pop("wl", None)
+        await message.reply_text("✅ تنظیمات خوش آمد ذخیره شد.", reply_markup=ReplyKeyboardRemove())
+    elif text == WL_RESET:
+        state["step"] = None
+        await welcome_save(group_id, welcome_message=None)
+        adv_set(group_id, "media", None, "welcfg")
+        adv_set(group_id, "buttons", None, "welcfg")
+        await message.reply_text("🧹 متن، رسانه و دکمه‌ها به حالت پیش‌فرض برگشت.")
+    elif text == WL_VIEW:
+        state["step"] = None
+        await preview()
+    elif text == WL_HELP:
+        state["step"] = None
+        await message.reply_text(
+            "📒 راهنما\n\nمتن: پیام خوش آمد را عوض می‌کند.\nرسانه: عکس، فیلم یا گیف اضافه می‌کند.\n"
+            "دکمه شیشه‌ای: اول اسم و بعد لینک را می‌فرستید.\nریست: همه چیز پیش‌فرض می‌شود.\nپایان: بستن پنل.")
+    elif state["step"] == "text" and text:
+        if len(message.text) > (900 if kind else 1500):
+            await message.reply_text("متن طولانی است؛ کوتاه‌تر بفرستید (با رسانه حداکثر ۹۰۰ کاراکتر).")
+        else:
+            state["step"] = None
+            await welcome_save(group_id, welcome_message=message.text_html, welcome_enabled=True)
+            await message.reply_text("✅ متن ذخیره شد. پیام خوش آمد به شکل زیر خواهد شد:")
+            await preview()
+    elif state["step"] == "media":
+        if message.photo:
+            media = f"photo:{message.photo[-1].file_id}"
+        elif message.animation:
+            media = f"animation:{message.animation.file_id}"
+        elif message.video:
+            media = f"video:{message.video.file_id}"
+        else:
+            await message.reply_text("فقط عکس، فیلم یا گیف بفرستید.")
+            raise ApplicationHandlerStop
+        if len(group.welcome_message or "") > 900:
+            await message.reply_text("متن فعلی برای زیرنویس رسانه طولانی است؛ اول متن را کوتاه کنید.")
+        else:
+            state["step"] = None
+            adv_set(group_id, "media", media, "welcfg")
+            await message.reply_text("✅ رسانه اضافه شد. پیام خوش آمد به شکل زیر خواهد شد:")
+            await preview()
+    elif state["step"] == "name" and text:
+        state.update(step="url", name=text[:64])
+        await message.reply_text("📝 گام دوم:\nلینک دکمه را ارسال کنید")
+    elif state["step"] == "url" and text:
+        url = welcome_url(text)
+        if not url:
+            await message.reply_text("لینک معتبر نیست؛ دوباره ارسال کنید.")
+        else:
+            state["step"] = None
+            adv_set(group_id, "buttons", json.dumps(buttons + [[state["name"], url]], ensure_ascii=False), "welcfg")
+            await message.reply_text("✅ دکمه با موفقیت اضافه شد!\nپیام خوش آمد به شکل زیر خواهد شد:")
+            await preview()
     else:
-        value = None if text == normalize_fa("پیش‌فرض") else message.text_html
-        group = await welcome_group(group_id)
-        await welcome_save(group_id, welcome_message=value, welcome_enabled=True)
-        await message.reply_text("✅ پیام خوش‌آمدگویی ذخیره شد. پیش‌نمایش:")
-        await send_premium(message.reply_text, welcome_render(value, group.title, update.effective_user))
+        await message.reply_text("• گزینه‌ی مورد نظر خود را انتخاب کنید.", reply_markup=welcome_keyboard())
     raise ApplicationHandlerStop
 
 
@@ -6743,8 +6858,9 @@ def main() -> None:
     application.add_handler(CallbackQueryHandler(warn_callback_handler, pattern=r"^wn_"))
     application.add_handler(CallbackQueryHandler(welcome_callback_handler, pattern=r"^wl_"))
     application.add_handler(MessageHandler(
-        filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND,
-        welcome_text_handler), group=-5)
+        filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE & ~filters.COMMAND
+        & (filters.TEXT | filters.PHOTO | filters.VIDEO | filters.ANIMATION),
+        welcome_editor_handler), group=-5)
     application.add_handler(CallbackQueryHandler(gate_answer_handler, pattern=r"^gq_"))
     application.add_handler(CallbackQueryHandler(temp_callback_handler, pattern=r"^tm_"))
     application.add_handler(CallbackQueryHandler(betray_callback_handler, pattern=r"^bt_"))
